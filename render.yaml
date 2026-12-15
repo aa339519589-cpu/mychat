@@ -2,6 +2,7 @@ services:
   - type: web
     name: mychat
     runtime: node
+    plan: free
     # Releases are promoted by release-image.yml after Verify and Security pass.
     autoDeployTrigger: off
     buildCommand: npm ci --ignore-scripts --legacy-peer-deps && npm run build
