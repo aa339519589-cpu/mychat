@@ -26,13 +26,7 @@ function modelList(value: unknown): ModelCatalogItem[] {
 }
 
 async function fetchCatalog(): Promise<ModelCatalogItem[]> {
-  const response = await fetch("/api/models", {
-    cache: "no-store",
-    headers: { Accept: "application/json" },
-  })
-  if (!response.ok) throw new Error(`catalog ${response.status}`)
-  const payload = await response.json() as CatalogPayload
-  return modelList(payload.models)
+  return [["moonshotai/kimi-k3.1-pro","Kimi K3.1 Pro"],["deepseek/deepseek-v4.1-flash","DeepSeek V4.1 Flash"]].map(([id,name])=>({id,name,provider:"Open Math OS",access:"quota",outputKind:"chat",promptPrice:0,completionPrice:0,contextLength:1048576,vision:false,tools:false,flagship:true,reasoningEfforts:[],defaultReasoningEffort:null,reasoningMandatory:false}))
 }
 
 function isSelectable(model: ModelCatalogItem): boolean {

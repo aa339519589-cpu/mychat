@@ -1,2 +1,5 @@
-import OpenChat from "@/components/open-chat"
-export default function Page(){return <OpenChat/>}
+import { MyChatApp } from "@/components/mychat-app"
+
+export default function Page() {
+  return <MyChatApp />
+}

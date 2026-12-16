@@ -48,7 +48,10 @@ function sidebarMemoryState(memory: ReturnType<typeof useMemories>): AppSidebarP
 }
 
 export function LiteraryChat() {
-  const { user, setUser, authChecked } = useAuthUser()
+  const user = {id:"local",is_anonymous:true,email:"本机访客"} as import("@supabase/supabase-js").User
+  const [workspaceReady,ready]=useState(false)
+  const [sending,busy]=useState(false)
+  const cancel=useRef<AbortController|null>(null)
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [activeId, setActiveId] = useState("")
   const [hydratingConversationId, setHydratingConversationId] = useState<string | null>(null)
@@ -71,21 +74,37 @@ export function LiteraryChat() {
   const memory = useMemories(user)
   const model = useModelSelection({ setSearchMode, setHistoryRetrieval, setRenderEnabled })
   const project = useProjects({ user, draftIdRef, setActiveId, setConversations, setDrawerOpen: layout.setDrawerOpen })
-  const workspaceReady = useChatBootstrap({
-    user,
-    routeConversationId: route.routeConversationId,
-    replaceConversation: route.replaceConversation,
-    setConversations,
-    setActiveId,
-    loadedRef,
-    draftIdRef,
-    rootConversationIdRef,
-    memory: bootstrapMemoryActions(memory),
-    project: { set: project.setProjects, reset: project.resetProjects },
-    model: { restore: model.restoreModelSelection, reset: model.resetModelEndpoints },
-    onConversationHydrated: id => resumeHydratedRef.current(id),
-  })
-
+  useEffect(()=>{
+    let items: Conversation[]=[]
+    try{items=JSON.parse(localStorage.getItem("mychat-threads")||"[]")}catch{}
+    if(!items.length)items=[createDraft(crypto.randomUUID())]
+    const current=items.find(x=>x.id===route.routeConversationId)||items[0]
+    rootConversationIdRef.current=current.id
+    draftIdRef.current=current.draft?current.id:null
+    setActiveId(current.id);setConversations(items);ready(true)
+  },[])
+  useEffect(()=>{if(workspaceReady)localStorage.setItem("mychat-threads",JSON.stringify(conversations))},[workspaceReady,conversations])
+  async function localSend(text:string){
+    if(!active||sending||!text.trim())return
+    const key=sessionStorage.getItem('mychat-key')||prompt("Open Math OS API Key（仅当前标签页）")?.trim()
+    if(!key)return
+    sessionStorage.setItem('mychat-key',key)
+    const id=active.id,mid=crypto.randomUUID(),time="此刻",ts=new Date().toISOString()
+    const history=[...active.messages,{id:crypto.randomUUID(),role:"user" as const,content:text,time,ts}]
+    const draw=(content:string)=>setConversations(old=>old.map(c=>c.id!==id?c:{...c,title:c.draft?text.slice(0,32):c.title,draft:false,excerpt:text.slice(0,60),messages:[...history,{id:mid,role:"assistant" as const,content,time,ts}]}))
+    draftIdRef.current=null;busy(true);draw("")
+    const controller=new AbortController();cancel.current=controller
+    let content=""
+    try{
+      const r=await fetch("/api/open-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key,model:model.activeModelId||"moonshotai/kimi-k3.1-pro",messages:history.slice(-60).map(({role,content})=>({role,content}))}),signal:controller.signal})
+      if(!r.ok||!r.body){sessionStorage.removeItem("mychat-key");throw Error()}
+      const reader=r.body.getReader(),decoder=new TextDecoder();let pending=""
+      for(;;){const {value,done}=await reader.read();if(done)break;pending+=decoder.decode(value,{stream:true});const lines=pending.split("\n");pending=lines.pop()||""
+      for(const line of lines)if(line.startsWith("data:"))try{content+=JSON.parse(line.slice(5)).choices?.[0]?.delta?.content||""}catch{}
+      draw(content)}
+      if(!content)draw("未收到正文，请重试。")
+    }catch{draw(content||(controller.signal.aborted?"已停止":"请求失败，请检查密钥或网络。"))}finally{busy(false)}
+  }
   const handleGitHubCallback = useEffectEvent(() => {
     const github = new URLSearchParams(window.location.search).get("github")
     if (!github) return
@@ -148,28 +167,8 @@ export function LiteraryChat() {
   async function activateConversation(id: string) {
     const activationToken = ++activationTokenRef.current
     setActiveId(id); layout.setDrawerOpen(false); layout.setOpenArtifactId(null)
-    const existing = conversationsRef.current.find(item => item.id === id)
-    const hasLocalMessages = (existing?.messages.length ?? 0) > 0
-    const alreadyLoaded = loadedRef.current.has(id)
-    // Only lock the composer when this conversation has no local history yet.
-    if (!hasLocalMessages && !alreadyLoaded) setHydratingConversationId(id)
-    const locallyRunning = generation.generationByConversation[id]?.status === "running"
-    const reconciled = await synchronizeConversationState({
-      hydrate: locallyRunning ? async () => undefined : async () => {
-        const messages = await fetchReliableMessages(id)
-        loadedRef.current.add(id)
-        setConversations(previous => previous.map(conversation => {
-          if (conversation.id !== id) return conversation
-          const merged = reconcileRemoteMessages(conversation.messages, messages)
-          return { ...conversation, messages: merged, excerpt: lastExcerpt(merged) }
-        }))
-      },
-      reconcile: () => generation.resumeGenerationIfNeeded(id),
-      isCancelled: () => activationTokenRef.current !== activationToken,
-    })
-    if (reconciled) setHydratingConversationId(current => current === id ? null : current)
+    setHydratingConversationId(null)
   }
-
   function handleSelect(id: string) { const conversation = conversationsRef.current.find(item => item.id === id); route.openConversation(conversation?.draft ? null : id); void activateConversation(id) }
   const syncConversationRoute = useEffectEvent(() => {
     if (!workspaceReady) return
@@ -255,7 +254,7 @@ export function LiteraryChat() {
   function handleTogglePin(id: string) { const current = conversationsRef.current.find(item => item.id === id); if (!current) return; const pinned = !current.pinned; setConversations(previous => previous.map(conversation => conversation.id === id ? { ...conversation, pinned } : conversation)); setConversationPinned(id, pinned) }
   function handleRename(id: string, title: string) { const nextTitle = title.trim(); if (!nextTitle) return; setConversations(previous => previous.map(conversation => conversation.id === id ? { ...conversation, title: nextTitle } : conversation)); updateConversationTitle(id, nextTitle) }
   function handleMove(id: string, projectId: string | null) { setConversations(previous => previous.map(conversation => conversation.id === id ? { ...conversation, projectId } : conversation)); setConversationProject(id, projectId) }
-  async function handleLogout() { await createClient().auth.signOut(); setUser(null) }
+  async function handleLogout() { sessionStorage.removeItem("mychat-key");location.reload() }
   async function handleDeleteAll() { await deleteAllConversations(); for (const conversation of conversationsRef.current) removeCachedMessages(conversation.id); const id = crypto.randomUUID(); activationTokenRef.current += 1; loadedRef.current.clear(); draftIdRef.current = id; rootConversationIdRef.current = id; setHydratingConversationId(null); setConversations([createDraft(id)]); setActiveId(id); route.openConversation(null) }
 
   const sidebar: AppSidebarProps = {
@@ -266,7 +265,7 @@ export function LiteraryChat() {
     session: { email: user?.email ?? "", logout: handleLogout, openCode: () => { layout.setDrawerOpen(false); layout.setCodeOpen(true) }, openArtifacts: () => { layout.setDrawerOpen(false); layout.setArtifactLibraryOpen(true) } },
   }
 
-  if (!authChecked) return <div className="h-dvh w-full bg-background paper-grain" />
+  if (!workspaceReady) return <div className="h-dvh w-full bg-background paper-grain" />
   if (!user) return <LoginScreen />
   const controller: LiteraryChatViewController = {
     session: { user },
@@ -275,8 +274,8 @@ export function LiteraryChat() {
     layout,
     chat: {
       scrollRef,
-      messages: { showTokenUsage, onRegenerate: generation.handleRegenerate, onEditUserMessage: generation.handleEditUserMessage, onRegenerateFromUser: generation.handleRegenerateFromUser, isLoading: !authorityReady || generation.isActiveGenerating, onOpenArtifact: layout.setOpenArtifactId, openArtifactId: layout.openArtifactId },
-      input: { onSend: generation.handleSend, activeTier: model.activeTier, onTierChange: model.handleTierChange, models: model.catalog, endpoints: model.modelEndpoints, activeModelId: model.activeModelId, activeModel: model.activeModel, activeEndpointId: model.activeEndpointId, activeEndpoint: model.activeEndpoint, onModelChange: model.handleModelSelect, onEndpointChange: model.handleEndpointSelect, reasoningEffort: model.reasoningEffort, onReasoningChange: model.setReasoningEffort, searchMode, onSearchModeChange: setSearchMode, historyRetrieval, onHistoryRetrievalChange: setHistoryRetrieval, renderEnabled, onRenderEnabledChange: setRenderEnabled, disabled: !authorityReady, isLoading: generation.isActiveGenerating, onStop: generation.handleStop },
+      messages: { showTokenUsage, onRegenerate: generation.handleRegenerate, onEditUserMessage: generation.handleEditUserMessage, onRegenerateFromUser: generation.handleRegenerateFromUser, isLoading: !authorityReady || sending, onOpenArtifact: layout.setOpenArtifactId, openArtifactId: layout.openArtifactId },
+      input: { onSend: localSend, activeTier: model.activeTier, onTierChange: model.handleTierChange, models: model.catalog, endpoints: model.modelEndpoints, activeModelId: model.activeModelId, activeModel: model.activeModel, activeEndpointId: model.activeEndpointId, activeEndpoint: model.activeEndpoint, onModelChange: model.handleModelSelect, onEndpointChange: model.handleEndpointSelect, reasoningEffort: model.reasoningEffort, onReasoningChange: model.setReasoningEffort, searchMode, onSearchModeChange: setSearchMode, historyRetrieval, onHistoryRetrievalChange: setHistoryRetrieval, renderEnabled, onRenderEnabledChange: setRenderEnabled, disabled: !authorityReady, isLoading: sending, onStop: ()=>cancel.current?.abort() },
     },
   }
   return <LiteraryChatView controller={controller} />
